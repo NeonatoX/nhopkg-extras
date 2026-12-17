@@ -1,0 +1,387 @@
+#!/bin/bash
+###############################################################################
+# binrpm2nho - convierte un paquete .rpm a .nho e lo instala con nhopkg
+###############################################################################
+
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/libextracommon
+source "$SCRIPT_DIR/lib/libextracommon"
+
+usage() {
+    cat <<EOF
+$(basename "$0") - convierte un .rpm a .nho y lo instala con nhopkg
+
+Uso: $(basename "$0") [opciones] <archivo.rpm>
+
+Opciones:
+  -o, --output <dir>  Directorio de salida para el .nho (por defecto: \$PWD)
+      --nodeps        Omitir resolución de dependencias (nhopkg --no-check-deps)
+      --noconfirm     Sin preguntas (reservado; fase 2 no pregunta)
+      --no-install    Solo crear el .nho, no instalarlo
+  -h, --help          Muestra esta ayuda
+EOF
+}
+
+output_dir="$PWD"
+nodeps=false
+noconfirm=false
+no_install=false
+rpm_file=""
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -o|--output)
+            [[ -n "${2:-}" ]] || extra_die "Falta el directorio para $1."
+            output_dir="$2"
+            shift 2
+            ;;
+        --nodeps)
+            nodeps=true
+            shift
+            ;;
+        --noconfirm)
+            noconfirm=true
+            shift
+            ;;
+        --no-install)
+            no_install=true
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        -*)
+            extra_die "Opción desconocida: $1"
+            ;;
+        *)
+            [[ -z "$rpm_file" ]] || extra_die "Solo se admite un archivo .rpm."
+            rpm_file="$1"
+            shift
+            ;;
+    esac
+done
+
+[[ -n "$rpm_file" ]] || { usage >&2; extra_die "Falta el archivo .rpm."; }
+[[ -f "$rpm_file" ]] || extra_die "No existe el archivo: $rpm_file"
+rpm_file="$(cd "$(dirname "$rpm_file")" && pwd)/$(basename "$rpm_file")"
+output_dir="$(mkdir -p "$output_dir" && cd "$output_dir" && pwd)"
+
+tmp="$(mktemp -d)" || extra_die "No se pudo crear el directorio temporal."
+cleanup() {
+    rm -rf "$tmp"
+    [[ -n "${EXTRA_TMP_NHO:-}" ]] && rm -rf "$EXTRA_TMP_NHO"
+}
+trap cleanup EXIT
+
+extra_reset_meta
+
+# ---------------------------------------------------------------------------
+# Leer cabecera con rpm de busybox
+# ---------------------------------------------------------------------------
+extra_log "Leyendo cabecera del .rpm con rpm de busybox..."
+rpm_info="$(extra_bb rpm -qpi "$rpm_file" 2>&1)" || extra_die "No se pudo leer la cabecera del .rpm: $rpm_info"
+
+r_name="" r_version="" r_release="" r_epoch="" r_group="" r_license=""
+r_vendor="" r_url="" r_summary=""
+r_desc=""
+in_desc=false
+
+while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$in_desc" == true ]]; then
+        r_desc+="${r_desc:+$'\n'}$line"
+        continue
+    fi
+    [[ "$line" == *:* ]] || continue
+    key="${line%%:*}"
+    key="${key#"${key%%[![:space:]]*}"}"
+    key="${key%"${key##*[![:space:]]}"}"
+    val="${line#*:}"
+    val="${val#"${val%%[![:space:]]*}"}"
+    val="${val%"${val##*[![:space:]]}"}"
+    case "$key" in
+        Name)        r_name="$val" ;;
+        Version)     r_version="$val" ;;
+        Release)     r_release="$val" ;;
+        Epoch)       r_epoch="$val" ;;
+        Group)       r_group="$val" ;;
+        License)     r_license="$val" ;;
+        Vendor)      r_vendor="$val" ;;
+        URL)         r_url="$val" ;;
+        Summary)     r_summary="$val" ;;
+        Description) in_desc=true; [[ -n "$val" ]] && r_desc="$val" ;;
+    esac
+done <<< "$rpm_info"
+
+[[ -n "$r_name" ]] || extra_die "La cabecera del .rpm no define Name."
+[[ -n "$r_version" ]] || extra_die "La cabecera del .rpm no define Version."
+[[ -n "$r_release" ]] || extra_die "La cabecera del .rpm no define Release."
+
+# --- Versión RPM: [epoch:]version-release -> pkgver/pkgrel ---
+pkgver="$r_version"
+pkgrel="$r_release"
+[[ -n "$r_epoch" && "$r_epoch" != "0" ]] && extra_warn "Epoch $r_epoch descartado (nhopkg no lo usa)."
+
+# --- Arquitectura: el nombre del .rpm termina en .<arch>.rpm ---
+rpm_arch=""
+if [[ "$(basename "$rpm_file")" =~ \.([A-Za-z0-9_]+)\.rpm$ ]]; then
+    rpm_arch="${BASH_REMATCH[1]}"
+fi
+case "$rpm_arch" in
+    noarch)                  pkg_arch="any" ;;
+    x86_64)                  pkg_arch="x86_64" ;;
+    i386|i486|i586|i686)     pkg_arch="i686" ;;
+    aarch64)                 pkg_arch="aarch64" ;;
+    armv7hl|armhfp|armhf)    pkg_arch="armv7h" ;;
+    ppc64le|s390x|riscv64)   pkg_arch="$rpm_arch" ;;
+    "")
+        pkg_arch="$(uname -m)"
+        extra_warn "No se pudo deducir la arquitectura del nombre del .rpm; se usa $pkg_arch."
+        ;;
+    *)
+        pkg_arch="$rpm_arch"
+        extra_warn "Arquitectura RPM desconocida: $rpm_arch (se usa tal cual)."
+        ;;
+esac
+
+pkgname="$r_name"
+if [[ -n "$r_summary" ]]; then
+    M_PKGDESC="$r_summary"
+else
+    M_PKGDESC="${r_desc%%$'\n'*}"
+fi
+[[ -n "$r_license" ]] && M_LICENSE=("$r_license")
+[[ -n "$r_group" ]] && M_GROUPS=("$r_group")
+[[ -n "$r_url" ]] && url="$r_url"
+
+# ---------------------------------------------------------------------------
+# Cabecera RPM: offset del payload y etiquetas de dependencias
+# ---------------------------------------------------------------------------
+
+_rpm_main_offset() {
+    local _f="$1" _sigsz _ni _hs _pad
+    local -a _b=()
+    read -r -a _b <<< "$(extra_tool od -An -v -tu1 -j 96 -N 16 "$_f" 2>/dev/null)" || return 1
+    [[ "${#_b[@]}" -ge 16 ]] || return 1
+    # Firma: magia 8e ad e8 01 + 4 bytes de relleno
+    [[ "${_b[0]} ${_b[1]} ${_b[2]} ${_b[3]}" == "142 173 232 1" ]] || return 1
+    _ni=$(( (_b[8] << 24) | (_b[9] << 16) | (_b[10] << 8) | _b[11] ))
+    _hs=$(( (_b[12] << 24) | (_b[13] << 16) | (_b[14] << 8) | _b[15] ))
+    _sigsz=$(( 16 + _ni * 16 + _hs ))
+    _pad=$(( (8 - (_sigsz % 8)) % 8 ))
+    printf '%s\n' $(( 96 + _sigsz + _pad ))
+}
+
+# _rpm_payload_offset <archivo.rpm>: imprime el offset del payload.
+_rpm_payload_offset() {
+    local _f="$1" _main _ni _hs
+    local -a _b=()
+    _main="$(_rpm_main_offset "$_f")" || return 1
+    read -r -a _b <<< "$(extra_tool od -An -v -tu1 -j "$_main" -N 16 "$_f" 2>/dev/null)" || return 1
+    [[ "${#_b[@]}" -ge 16 ]] || return 1
+    [[ "${_b[0]} ${_b[1]} ${_b[2]} ${_b[3]}" == "142 173 232 1" ]] || return 1
+    _ni=$(( (_b[8] << 24) | (_b[9] << 16) | (_b[10] << 8) | _b[11] ))
+    _hs=$(( (_b[12] << 24) | (_b[13] << 16) | (_b[14] << 8) | _b[15] ))
+    printf '%s\n' $(( _main + 16 + _ni * 16 + _hs ))
+}
+
+# _rpm_dump_header_tags <archivo.rpm> <directorio>
+# Escribe provides/requires/conflicts/obsoletes/recommends/suggests.
+_rpm_dump_header_tags() {
+    local _f="$1" _out="$2" _main _ni _hs _idx_start _store_start
+    local _i _base _tag _typ _off _cnt _pos _num _k _byte _cur _oct _ch _tag_name
+    local -a _hdr=() _idx=() _store=() _line=()
+    local -A _ttype=() _toff=() _tcnt=()
+
+    _main="$(_rpm_main_offset "$_f")" || return 1
+    while read -r -a _line; do _hdr+=("${_line[@]}"); done \
+        < <(extra_tool od -An -v -tu1 -j "$_main" -N 16 "$_f" 2>/dev/null)
+    [[ ${#_hdr[@]} -ge 16 ]] || return 1
+    [[ "${_hdr[0]} ${_hdr[1]} ${_hdr[2]} ${_hdr[3]}" == "142 173 232 1" ]] || return 1
+    _ni=$(( (_hdr[8] << 24) | (_hdr[9] << 16) | (_hdr[10] << 8) | _hdr[11] ))
+    _hs=$(( (_hdr[12] << 24) | (_hdr[13] << 16) | (_hdr[14] << 8) | _hdr[15] ))
+    _idx_start=$(( _main + 16 ))
+    _store_start=$(( _idx_start + _ni * 16 ))
+    while read -r -a _line; do _idx+=("${_line[@]}"); done \
+        < <(extra_tool od -An -v -tu1 -j "$_idx_start" -N $(( _ni * 16 )) "$_f" 2>/dev/null)
+    while read -r -a _line; do _store+=("${_line[@]}"); done \
+        < <(extra_tool od -An -v -tu1 -j "$_store_start" -N "$_hs" "$_f" 2>/dev/null)
+    [[ ${#_idx[@]} -ge $(( _ni * 16 )) ]] || return 1
+
+    for ((_i = 0; _i < _ni; _i++)); do
+        _base=$(( _i * 16 ))
+        _tag=$(( (_idx[_base] << 24) | (_idx[_base + 1] << 16) | (_idx[_base + 2] << 8) | _idx[_base + 3] ))
+        _typ=$(( (_idx[_base + 4] << 24) | (_idx[_base + 5] << 16) | (_idx[_base + 6] << 8) | _idx[_base + 7] ))
+        _off=$(( (_idx[_base + 8] << 24) | (_idx[_base + 9] << 16) | (_idx[_base + 10] << 8) | _idx[_base + 11] ))
+        _cnt=$(( (_idx[_base + 12] << 24) | (_idx[_base + 13] << 16) | (_idx[_base + 14] << 8) | _idx[_base + 15] ))
+        _ttype[$_tag]="$_typ"; _toff[$_tag]="$_off"; _tcnt[$_tag]="$_cnt"
+    done
+
+    mkdir -p "$_out" || return 1
+    for _tag in 1047 1049 1054 1090 1117 5046 5049; do
+        _typ="${_ttype[$_tag]:-}"
+        [[ -n "$_typ" ]] || continue
+        case "$_tag" in
+            1047) _tag_name=provides ;;
+            1049) _tag_name=requires ;;
+            1054) _tag_name=conflicts ;;
+            1090) _tag_name=obsoletes ;;
+            1117) _tag_name=filenames ;;
+            5046) _tag_name=recommends ;;
+            5049) _tag_name=suggests ;;
+        esac
+        _off="${_toff[$_tag]}"; _cnt="${_tcnt[$_tag]}"
+        _pos=$_off; _num=$_cnt
+        [[ "$_typ" == 6 ]] && _num=1
+        : > "$_out/$_tag_name"
+        for ((_k = 0; _k < _num; _k++)); do
+            _cur=""
+            while (( _pos < ${#_store[@]} )); do
+                _byte=${_store[_pos]}; (( _pos++ ))
+                (( _byte == 0 )) && break
+                printf -v _oct '%03o' "$_byte"
+                printf -v _ch "%b" "\\$_oct"
+                _cur+="$_ch"
+            done
+            printf '%s\n' "$_cur" >> "$_out/$_tag_name"
+        done
+    done
+    return 0
+}
+
+_rpm_clean_tag_name() {
+    printf '%s' "$1" | sed -E 's/\([^)]*\)//g; s/[[:space:]]*=.*$//; s/^[[:space:]]+//; s/[[:space:]]+$//'
+}
+
+_rpm_collect_header_deps() {
+    local _f="$1" _dir="$2" _raw _clean _p _norm _tag_name
+    local -A _self=() _seen_req=() _seen_opt=()
+    local -a _ary_names=() _ary_files=()
+    _rpm_dump_header_tags "$_f" "$_dir" || return 1
+    _self["$r_name"]=1
+    if [[ -f "$_dir/provides" ]]; then
+        while IFS= read -r _p; do
+            [[ -n "$_p" ]] || continue
+            case "$_p" in config\(*\)|bundled\(*\)|rpmlib\(*\)|rtld\(*\)) continue ;; esac
+            _norm="$(_rpm_clean_tag_name "$_p")"
+            [[ -n "$_norm" ]] && _self["$_norm"]=1
+        done < "$_dir/provides"
+    fi
+    # Librerías incluidas en el propio paquete: sus Requires de soname no
+    # necesitan otro paquete aunque no aparezcan en Provides.
+    if [[ -f "$_dir/filenames" ]]; then
+        while IFS= read -r _p; do
+            [[ -n "$_p" ]] || continue
+            _norm="${_p##*/}"
+            [[ "$_norm" == *.so || "$_norm" == *.so.* ]] && _self["$_norm"]=1
+        done < "$_dir/filenames"
+    fi
+
+    _ary_names=(required optional)
+    _ary_files=("$_dir/requires" "$_dir/recommends")
+    local _idx
+    for _idx in 0 1; do
+        local _dest_name="${_ary_names[$_idx]}"
+        local _file="${_ary_files[$_idx]}"
+        if [[ -f "$_file" ]]; then
+            while IFS= read -r _raw; do
+                [[ -n "$_raw" ]] || continue
+                case "$_raw" in
+                    rpmlib\(*\)|rtld\(*\)|config\(*\)|bundled\(*\)) continue ;;
+                    /*) extra_warn "Dependencia de archivo RPM omitida: $_raw"; continue ;;
+                esac
+                _clean="$(_rpm_clean_tag_name "$_raw")"
+                [[ -n "$_clean" ]] || continue
+                [[ -n "${_self[$_clean]:-}" ]] && continue
+                if [[ "$_dest_name" == required ]]; then
+                    [[ -n "${_seen_req[$_clean]:-}" ]] && continue
+                    [[ -n "${_seen_opt[$_clean]:-}" ]] && continue
+                    _seen_req["$_clean"]=1
+                    EXTRA_DEP_RAW_REQUIRED+=("$_clean")
+                else
+                    [[ -n "${_seen_req[$_clean]:-}" ]] && continue
+                    [[ -n "${_seen_opt[$_clean]:-}" ]] && continue
+                    _seen_opt["$_clean"]=1
+                    EXTRA_DEP_RAW_OPTIONAL+=("$_clean")
+                fi
+            done < "$_file"
+        fi
+    done
+    # Sugerencias (solo opcionales)
+    if [[ -f "$_dir/suggests" ]]; then
+        while IFS= read -r _raw; do
+            [[ -n "$_raw" ]] || continue
+            case "$_raw" in rpmlib\(*\)|rtld\(*\)|config\(*\)|bundled\(*\)) continue ;; esac
+            _clean="$(_rpm_clean_tag_name "$_raw")"
+            [[ -n "$_clean" ]] || continue
+            [[ -n "${_self[$_clean]:-}" ]] && continue
+            [[ -n "${_seen_req[$_clean]:-}" ]] && continue
+            [[ -n "${_seen_opt[$_clean]:-}" ]] && continue
+            _seen_opt["$_clean"]=1
+            EXTRA_DEP_RAW_OPTIONAL+=("$_clean")
+        done < "$_dir/suggests"
+    fi
+    return 0
+}
+
+rpm_size="$(wc -c < "$rpm_file" | tr -d '[:space:]')"
+payload_off="$(_rpm_payload_offset "$rpm_file" || true)"
+mkdir -p "$tmp/data"
+
+if [[ -z "$payload_off" ]]; then
+    extra_warn "No se reconoce la cabecera RPM; se intenta rpm2cpio de busybox."
+    payload_off=0
+fi
+
+payload_len=$(( rpm_size - payload_off ))
+if [[ "$payload_off" -gt 0 && "$payload_len" -le 0 ]]; then
+    extra_warn "El .rpm no tiene payload (paquete sin archivos)."
+else
+    payload_magic=""
+    if [[ "$payload_off" -gt 0 ]]; then
+        payload_magic="$(extra_tool od -An -tx1 -j "$payload_off" -N 4 "$rpm_file" | tr -d ' \n')"
+    fi
+
+    extra_log "Extrayendo contenido del .rpm..."
+    case "$payload_magic" in
+        28b52ffd)
+            # Busybox rpm2cpio no soporta zstd; se descomprime con zstd + cpio.
+            extra_log "Payload zstd detectado; usando zstd y cpio."
+            if ! extra_tool tail -c +"$((payload_off + 1))" "$rpm_file" \
+                | extra_tool zstd -q -dc \
+                | (cd "$tmp/data" && extra_tool cpio -idmu -R "$(id -u):$(id -g)"); then
+                extra_die "No se pudo extraer el payload zstd del .rpm."
+            fi
+            ;;
+        *)
+            if ! extra_bb rpm2cpio "$rpm_file" \
+                | (cd "$tmp/data" && extra_tool cpio -idmu -R "$(id -u):$(id -g)"); then
+                extra_die "No se pudo extraer el contenido del .rpm."
+            fi
+            ;;
+    esac
+fi
+
+# --- Dependencias (Requires/Recommends/Suggests de la cabecera RPM) ---
+if ! _rpm_collect_header_deps "$rpm_file" "$tmp/rpmtags"; then
+    extra_warn "No se pudieron leer las dependencias de la cabecera RPM."
+fi
+extra_process_dependencies rpm "$nodeps" "$no_install"
+
+# --- Crear el .nho ---
+extra_log "Creando .nho para $pkgname $pkgver-$pkgrel ($pkg_arch)..."
+extra_create_nho "$tmp/data" "$output_dir"
+nho_file="$EXTRA_NHO_OUT"
+
+# --- Instalar ---
+if [[ "$no_install" == true ]]; then
+    extra_log "Listo (--no-install): $nho_file"
+else
+    extra_log "Instalando $nho_file..."
+    if ! extra_install_nho "$nho_file" "$([[ "$nodeps" == true ]] && echo --nodeps)"; then
+        extra_die "nhopkg falló al instalar $nho_file."
+    fi
+    extra_log "${GREEN}Instalación completada:${NC} $nho_file"
+fi

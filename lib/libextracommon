@@ -1,0 +1,636 @@
+#!/bin/bash
+###############################################################################
+# libextracommon - funciones comunes para nhopkg-extras
+#
+# Convención de herramientas:
+#   - Si la herramienta existe en el sistema, se usa la del sistema.
+#   - Si no existe, se usa la de busybox como respaldo.
+#   - rpm, rpm2cpio, dpkg y dpkg-deb SIEMPRE son las de busybox.
+###############################################################################
+
+RED='\033[0;31m'
+YELLOW='\033[0;33m'
+GREEN='\033[0;32m'
+BLUE='\033[0;34m'
+NC='\033[0m'
+
+extra_log() {
+    echo -e "${BLUE}\t**INFO:${NC} $1"
+}
+
+extra_warn() {
+    echo -e "${YELLOW}\t**WARN:${NC} $1" >&2
+}
+
+extra_die() {
+    echo -e "${RED}\t**ERROR:${NC} $1" >&2
+    exit 1
+}
+
+# ---------------------------------------------------------------------------
+# Busybox y herramientas
+# ---------------------------------------------------------------------------
+
+# Directorio con los binarios estáticos de nhopkg (busybox, zstd).
+_extra_bb_dir() {
+    local _d
+    for _d in "${NHOPKG_BB_DIR:-}" /usr/lib/nhopkg/bin; do
+        [[ -n "$_d" && -d "$_d" ]] && { printf '%s\n' "$_d"; return 0; }
+    done
+    return 1
+}
+
+# Ruta al binario busybox.
+_extra_bb_bin() {
+    local _b _d
+    if [[ -n "${EXTRAS_BUSYBOX:-}" && -x "${EXTRAS_BUSYBOX}" ]]; then
+        printf '%s\n' "${EXTRAS_BUSYBOX}"
+        return 0
+    fi
+    if _d="$(_extra_bb_dir)" && [[ -x "$_d/busybox" ]]; then
+        printf '%s\n' "$_d/busybox"
+        return 0
+    fi
+    _b="$(command -v busybox 2>/dev/null || true)"
+    if [[ -n "$_b" && -x "$_b" ]]; then
+        printf '%s\n' "$_b"
+        return 0
+    fi
+    return 1
+}
+
+# Herramientas que siempre deben venir de busybox.
+extra_is_busybox_only() {
+    case "$1" in
+        rpm|rpm2cpio|dpkg|dpkg-deb) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# extra_bb <applet> [args...]: ejecuta un applet de busybox.
+extra_bb() {
+    local _applet="$1" _bb
+    shift
+    _bb="$(_extra_bb_bin)" || extra_die "No se encontró busybox (defina NHOPKG_BB_DIR o EXTRAS_BUSYBOX)."
+    "$_bb" "$_applet" "$@"
+}
+
+# extra_tool <herramienta> [args...]: usa la del sistema o, si falta, busybox.
+extra_tool() {
+    local _tool="$1" _d _bb
+    shift
+    if extra_is_busybox_only "$_tool"; then
+        extra_bb "$_tool" "$@"
+        return
+    fi
+    if command -v "$_tool" >/dev/null 2>&1; then
+        "$_tool" "$@"
+        return
+    fi
+    if _d="$(_extra_bb_dir)" && [[ -x "$_d/$_tool" ]]; then
+        "$_d/$_tool" "$@"
+        return
+    fi
+    if _bb="$(_extra_bb_bin)"; then
+        "$_bb" "$_tool" "$@"
+        return
+    fi
+    extra_die "Herramienta no encontrada: $_tool"
+}
+
+# ---------------------------------------------------------------------------
+# Metadatos del paquete (mismo modelo que neonatox-makepkg)
+# ---------------------------------------------------------------------------
+
+extra_reset_meta() {
+    pkgname=""
+    pkgver=""
+    pkgrel=""
+    pkg_arch=""
+    url=""
+    packager=""
+    M_PKGDESC=""
+    M_INSTALL=""
+    M_LICENSE=(); M_GROUPS=(); M_DEPENDS=(); M_OPTDEPENDS=()
+    M_PROVIDES=(); M_CONFLICTS=(); M_REPLACES=(); M_BACKUP=()
+    EXTRA_DEP_RAW_REQUIRED=()
+    EXTRA_DEP_RAW_OPTIONAL=()
+}
+
+# Une elementos no vacíos con un espacio.
+_extra_join_nonempty() {
+    local _res="" _v
+    for _v in "$@"; do
+        [[ -n "$_v" ]] && _res+="${_res:+ }$_v"
+    done
+    printf '%s\n' "$_res"
+}
+
+# Quita restricciones de versión de una dependencia: "foo (>= 1.2)" -> "foo".
+extra_strip_version() {
+    sed -E 's/[[:space:]]*\([^)]*\)//g; s/[[:space:]]*([<>=]+).*$//; s/^[[:space:]]+//; s/[[:space:]]+$//'
+}
+
+# ---------------------------------------------------------------------------
+# Dependencias: mapas y resolución con nhopkg
+# ---------------------------------------------------------------------------
+
+EXTRA_HOME_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+EXTRA_MAPS_DIR="${EXTRA_MAPS_DIR:-${EXTRA_HOME_DIR}/maps}"
+
+declare -gA EXTRA_MAP_DEB=()
+declare -gA EXTRA_MAP_RPM=()
+EXTRA_MAP_DEB_LOADED=false
+EXTRA_MAP_RPM_LOADED=false
+
+# Carga maps/<tipo>.map. Formato TSV:
+#   deb<TAB>nombre<TAB>destino1[,destino2]
+# También se aceptan dos columnas: nombre<TAB>destino1[,destino2]
+_extra_map_load() {
+    local _kind="$1" _file _line _f1 _f2 _f3 _key _targets
+    local -n _map="EXTRA_MAP_${_kind^^}"
+    local -n _loaded="EXTRA_MAP_${_kind^^}_LOADED"
+    [[ "$_loaded" == true ]] && return 0
+    _file="${EXTRA_MAPS_DIR}/${_kind}.map"
+    _loaded=true
+    [[ -f "$_file" ]] || return 0
+    while IFS=$'\t' read -r _f1 _f2 _f3 || [[ -n "${_f1:-}" ]]; do
+        _f1="${_f1%$'\r'}"
+        _f2="${_f2%$'\r'}"
+        _f3="${_f3%$'\r'}"
+        [[ -z "$_f1" || "$_f1" == \#* ]] && continue
+        if [[ -n "${_f3:-}" ]]; then
+            [[ "$_f1" == "$_kind" ]] || continue
+            _key="$_f2"
+            _targets="$_f3"
+        else
+            _key="$_f1"
+            _targets="${_f2:-}"
+        fi
+        _key="${_key//[[:space:]]/}"
+        _targets="${_targets//[[:space:]]/}"
+        [[ -n "$_key" && -n "$_targets" ]] || continue
+        _map["$_key"]="$_targets"
+    done < "$_file"
+}
+
+# _extra_map_get <tipo> <nombre>: imprime destinos del mapa o devuelve 1.
+_extra_map_get() {
+    local _kind="$1" _key="$2" _base
+    local -n _map="EXTRA_MAP_${_kind^^}"
+    if [[ -n "${_map[$_key]:-}" ]]; then
+        printf '%s\n' "${_map[$_key]}"
+        return 0
+    fi
+    # Soname sin versión: libfoo.so.1 -> libfoo.so
+    if [[ "$_key" == *.so.* ]]; then
+        _base="${_key%%.so.*}.so"
+        if [[ -n "${_map[$_base]:-}" ]]; then
+            printf '%s\n' "${_map[$_base]}"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+# extra_dep_candidates <tipo> <nombre>: imprime candidatos, uno por línea.
+extra_dep_candidates() {
+    local _kind="$1" _name="$2" _targets _t
+    _extra_map_load "$_kind"
+    if _targets="$(_extra_map_get "$_kind" "$_name")"; then
+        local -a _arr=()
+        IFS=',' read -r -a _arr <<< "$_targets"
+        for _t in "${_arr[@]}"; do
+            [[ -n "$_t" ]] && printf '%s\n' "$_t"
+        done
+    else
+        printf '%s\n' "$_name"
+    fi
+}
+
+# Limpia una alternativa de dependencia Debian: quita versión, arquitectura,
+# restricciones y espacios. "libc6:any (>= 2.34)" -> "libc6".
+extra_deb_dep_name() {
+    local _alt="$1"
+    _alt="$(printf '%s' "$_alt" | sed -E 's/\([^)]*\)//g; s/\[[^]]*\]//g; s/<[^>]*>//g')"
+    _alt="${_alt%%:*}"
+    _alt="${_alt//[[:space:]]/}"
+    printf '%s\n' "$_alt"
+}
+
+_extra_add_unique() {
+    local -n _arr="$1"
+    local _v="$2" _x
+    [[ -n "$_v" ]] || return 0
+    for _x in "${_arr[@]}"; do
+        [[ "$_x" == "$_v" ]] && return 0
+    done
+    _arr+=("$_v")
+}
+
+_extra_join_comma() {
+    local IFS=','
+    printf '%s' "$*"
+}
+
+# extra_dep_build_request <tipo> <archivo>
+# Escribe una petición por dependencia lógica:
+#   tipo<TAB>texto_original<TAB>cand_alt1a,cand_alt1b<TAB>cand_alt2a,...
+extra_dep_build_request() {
+    local _kind="$1" _req="$2" _typ _raw _a _alt_name _joined
+    local -a _items=() _alts=() _cl=() _fields=()
+    : > "$_req"
+    for _typ in required optional; do
+        _items=()
+        if [[ "$_typ" == required ]]; then
+            _items=("${EXTRA_DEP_RAW_REQUIRED[@]}")
+        else
+            _items=("${EXTRA_DEP_RAW_OPTIONAL[@]}")
+        fi
+        for _raw in "${_items[@]}"; do
+            [[ -n "$_raw" ]] || continue
+            _fields=("$_typ" "$_raw")
+            _alts=()
+            IFS='|' read -r -a _alts <<< "$_raw"
+            for _a in "${_alts[@]}"; do
+                if [[ "$_kind" == deb ]]; then
+                    _alt_name="$(extra_deb_dep_name "$_a")"
+                else
+                    _alt_name="$_a"
+                fi
+                [[ -n "$_alt_name" ]] || continue
+                _cl=()
+                mapfile -t _cl < <(extra_dep_candidates "$_kind" "$_alt_name")
+                [[ ${#_cl[@]} -gt 0 ]] || _cl=("$_alt_name")
+                _joined="$(_extra_join_comma "${_cl[@]}")"
+                _fields+=("$_joined")
+            done
+            [[ ${#_fields[@]} -gt 2 ]] || continue
+            (IFS=$'\t'; printf '%s\n' "${_fields[*]}")
+        done
+    done >> "$_req"
+}
+
+# Carga nhopkg.conf y las librerías de nhopkg en el shell actual.
+_extra_load_nhopkg_libs() {
+    local _saved_opts _conf _lib _base _extra _c
+    _saved_opts="$(set +o)"
+    set +euo pipefail
+    _conf="${NHOPKG_CONF:-/etc/nhopkg/nhopkg.conf}"
+    if [[ -f "$_conf" ]]; then
+        source "$_conf" >/dev/null 2>&1 || true
+    fi
+    local -a _candidates=(
+        "${NHOPKG_LIB:-}"
+        /usr/lib/nhopkg/libnhopkg
+        "${EXTRA_HOME_DIR}/lib/nhopkg/libnhopkg"
+        "${EXTRA_HOME_DIR}/../neonatox-nhopkg/builddir/src/libnhopkg"
+    )
+    _lib=""
+    for _c in "${_candidates[@]}"; do
+        [[ -n "$_c" && -f "$_c" ]] && { _lib="$_c"; break; }
+    done
+    if [[ -z "$_lib" ]]; then
+        eval "$_saved_opts"
+        return 1
+    fi
+    _base="${_lib%/*}"
+    NHOPKG_LIB="$_lib"
+    : "${NHOPKG_LOCALSTATEDIR:=/var/nhopkg}"
+    : "${NHOPKG_ACTIVE_REPOS:=core extra multilib}"
+    source "$_lib" >/dev/null 2>&1 || { eval "$_saved_opts"; return 1; }
+    for _extra in libnhoid libnhopkg_udepsys libnhopkg_download; do
+        [[ -f "$_base/$_extra" ]] && source "$_base/$_extra" >/dev/null 2>&1 || true
+    done
+    eval "$_saved_opts"
+    return 0
+}
+
+# Índice rápido de Provides por repositorio. Sustituye a
+# resolve_virtual_package dentro de la subshell de resolución: esa función
+# recorre todos los archivos con un grep por archivo y tarda decenas de
+# segundos con repositorios grandes.
+_extra_build_provides_index() {
+    local _repo _pkgdir _line _rest _file _token _name
+    for _repo in ${NHOPKG_ACTIVE_REPOS}; do
+        _pkgdir="${ROOT_PKG_STATE_DIR}/repo/${_repo}/packages"
+        [[ -d "$_pkgdir" ]] || continue
+        while IFS= read -r _line; do
+            [[ -n "$_line" ]] || continue
+            _file="${_line%%:*}"
+            _rest="${_line#*:}"
+            _rest="${_rest#*# Provides:}"
+            for _token in $_rest; do
+                _name="${_token%%=*}"
+                [[ -n "$_name" ]] || continue
+                if [[ -z "${_EXTRA_PROV_FILE[$_name]:-}" ]]; then
+                    _EXTRA_PROV_FILE["$_name"]="$_file"
+                    _EXTRA_PROV_REPO["$_name"]="$_repo"
+                fi
+            done
+        done < <(grep -H '^# Provides:' "$_pkgdir"/* 2>/dev/null)
+    done
+}
+
+# extra_dep_resolve <request> <selected> <missing> <queue>
+# Resuelve con nhopkg por nombre y por Provides. Devuelve 42 si faltan libs.
+extra_dep_resolve() {
+    local _req="$1" _sel="$2" _miss="$3" _queue="$4"
+    : > "$_sel"; : > "$_miss"; : > "$_queue"
+    (
+        set +euo pipefail
+        _extra_load_nhopkg_libs || exit 42
+        declare -F _dep_resolve_single >/dev/null 2>&1 || exit 42
+        # Las libs se cargan dentro de una función; sus declare -A quedan
+        # locales. Se declaran globales aquí para que la caché sea asociativa.
+        declare -A DEP_RESOLVED_CACHE=()
+        declare -A DEP_REPO_CACHE=()
+        declare -A _EXTRA_PROV_FILE=()
+        declare -A _EXTRA_PROV_REPO=()
+
+        local _root_prefix="${NHOPKG_ROOT:-}"
+        _root_prefix="${_root_prefix%/}"
+        ROOT_PKG_STATE_DIR="${_root_prefix}${NHOPKG_LOCALSTATEDIR}"
+        NHOPKG_TMPDIR="$(mktemp -d)" || exit 1
+        trap 'rm -rf "${NHOPKG_TMPDIR}"' EXIT
+        # Las colas y cachés ya vienen vacías de libnhopkg_udepsys.
+
+        _extra_build_provides_index
+        # Misma interfaz y semántica que resolve_virtual_package de nhopkg,
+        # pero usando el índice anterior.
+        resolve_virtual_package() {
+            local _search_name="$1"
+            RESOLVED_PKGFILE=""
+            RESOLVED_REPO=""
+            local _f="${_EXTRA_PROV_FILE[$_search_name]:-}"
+            if [[ -n "$_f" ]]; then
+                RESOLVED_PKGFILE="$_f"
+                RESOLVED_REPO="${_EXTRA_PROV_REPO[$_search_name]}"
+            fi
+        }
+
+        local _line _type _raw _chosen _resolved
+        local -a _fields=() _cands=()
+        local _i _cand _disp _entry _nm _repo _pf
+        while IFS= read -r _line; do
+            [[ -n "$_line" ]] || continue
+            _fields=()
+            IFS=$'\t' read -r -a _fields <<< "$_line"
+            _type="${_fields[0]:-}"
+            _raw="${_fields[1]:-}"
+            _chosen=""; _resolved=false
+            for ((_i = 2; _i < ${#_fields[@]}; _i++)); do
+                _cands=()
+                IFS=',' read -r -a _cands <<< "${_fields[$_i]}"
+                for _cand in "${_cands[@]}"; do
+                    [[ -n "$_cand" ]] || continue
+                    if [[ "$_type" == required ]]; then
+                        # Sin recursión: nhopkg -R -S resuelve las dependencias
+                        # de cada paquete faltante al instalarlo.
+                        if _dep_resolve_single "$_cand" required no yes; then
+                            _chosen="$_cand"; _resolved=true; break 2
+                        fi
+                    else
+                        _dep_resolve_single "$_cand" optional no yes
+                        if [[ -n "${DEP_RESOLVED_CACHE[$_cand]:-}" ]]; then
+                            _chosen="$_cand"; _resolved=true; break 2
+                        fi
+                    fi
+                done
+            done
+            if [[ "$_resolved" == true ]]; then
+                printf '%s\t%s\t%s\n' "$_type" "$_raw" "$_chosen" >> "$_sel"
+            else
+                _disp="${_fields[*]:2}"
+                printf '%s\t%s\t%s\n' "$_type" "$_raw" "$_disp" >> "$_miss"
+            fi
+        done < "$_req"
+
+        if [[ ${#RCASEPACKAGES[@]} -gt 0 ]]; then
+            for _entry in "${RCASEPACKAGES[@]}"; do
+                [[ -n "$_entry" ]] || continue
+                _nm=""
+                for _repo in ${NHOPKG_ACTIVE_REPOS}; do
+                    _pf="${ROOT_PKG_STATE_DIR}/repo/${_repo}/packages/${_entry}"
+                    if [[ -f "$_pf" ]]; then
+                        _nm="$(grep -m1 '^# Name:' "$_pf" 2>/dev/null | awk -F'\t' '{print $2}')"
+                        [[ -n "$_nm" ]] && break
+                    fi
+                done
+                [[ -n "$_nm" ]] || _nm="${_entry%-*-*}"
+                printf '%s\n' "$_nm"
+            done | sort -u > "$_queue"
+        fi
+    )
+}
+
+# Copia nombres traducidos sin resolver (primera alternativa, primer candidato).
+_extra_take_translated_only() {
+    local _req="$1" _type="$2" _dest="$3" _line _cands _first
+    local -a _fields=()
+    while IFS= read -r _line; do
+        [[ -n "$_line" ]] || continue
+        _fields=()
+        IFS=$'\t' read -r -a _fields <<< "$_line"
+        [[ "${_fields[0]:-}" == "$_type" ]] || continue
+        _cands="${_fields[2]:-}"
+        _first="${_cands%%,*}"
+        [[ -n "$_first" ]] && _extra_add_unique "$_dest" "$_first"
+    done < "$_req"
+}
+
+# extra_process_dependencies <deb|rpm> <nodeps> <no_install>
+# Traduce, resuelve e instala las dependencias faltantes con nhopkg -R -S.
+extra_process_dependencies() {
+    local _kind="$1" _nodeps="$2" _no_install="$3"
+    local _tmp _req _sel _miss _queue _rc _line _type _raw _chosen _disp _m
+    local -a _missing=() _queue_names=()
+
+    if [[ ${#EXTRA_DEP_RAW_REQUIRED[@]} -eq 0 && ${#EXTRA_DEP_RAW_OPTIONAL[@]} -eq 0 ]]; then
+        return 0
+    fi
+    _tmp="$(mktemp -d)" || extra_die "No se pudo crear el directorio temporal."
+    _req="${_tmp}/request"
+    _sel="${_tmp}/selected"
+    _miss="${_tmp}/missing"
+    _queue="${_tmp}/queue"
+    extra_dep_build_request "$_kind" "$_req"
+
+    if [[ "$_nodeps" == true ]]; then
+        extra_log "Resolución de dependencias omitida (--nodeps)."
+        _extra_take_translated_only "$_req" required M_DEPENDS
+        _extra_take_translated_only "$_req" optional M_OPTDEPENDS
+        rm -rf "$_tmp"
+        return 0
+    fi
+
+    extra_dep_resolve "$_req" "$_sel" "$_miss" "$_queue"
+    _rc=$?
+    if (( _rc == 42 )); then
+        if [[ "$_no_install" == true ]]; then
+            extra_warn "No se encontraron las librerías de nhopkg; se guardan las dependencias traducidas sin resolver."
+            _extra_take_translated_only "$_req" required M_DEPENDS
+            _extra_take_translated_only "$_req" optional M_OPTDEPENDS
+            rm -rf "$_tmp"
+            return 0
+        fi
+        rm -rf "$_tmp"
+        extra_die "No se encontraron las librerías de nhopkg para resolver dependencias (use --nodeps para omitir)."
+    elif (( _rc != 0 )); then
+        rm -rf "$_tmp"
+        extra_die "Error al resolver dependencias con nhopkg (código $_rc)."
+    fi
+
+    while IFS=$'\t' read -r _type _raw _chosen; do
+        [[ -n "$_type" ]] || continue
+        if [[ "$_type" == required ]]; then
+            _extra_add_unique M_DEPENDS "$_chosen"
+        else
+            _extra_add_unique M_OPTDEPENDS "$_chosen"
+        fi
+    done < "$_sel"
+
+    while IFS=$'\t' read -r _type _raw _disp; do
+        [[ -n "$_type" ]] || continue
+        _disp="${_disp//$'\t'/,}"
+        if [[ "$_type" == required ]]; then
+            _missing+=("$_raw -> ${_disp}")
+        else
+            extra_warn "Dependencia opcional no encontrada: $_raw (candidatas: $_disp)"
+        fi
+    done < "$_miss"
+
+    if [[ ${#_missing[@]} -gt 0 ]]; then
+        for _m in "${_missing[@]}"; do
+            extra_warn "Dependencia requerida sin resolver: $_m"
+        done
+        rm -rf "$_tmp"
+        extra_die "Faltan dependencias requeridas o entradas en maps/${_kind}.map (use --nodeps para omitir)."
+    fi
+
+    mapfile -t _queue_names < "$_queue"
+    if [[ ${#_queue_names[@]} -gt 0 ]]; then
+        if [[ "$_no_install" == true ]]; then
+            extra_warn "Dependencias faltantes (no se instalan por --no-install): ${_queue_names[*]}"
+        else
+            extra_log "Dependencias faltantes: ${_queue_names[*]}"
+            for _m in "${_queue_names[@]}"; do
+                extra_log "Instalando dependencia con nhopkg -R -S: $_m"
+                if ! nhopkg -R -S "$_m"; then
+                    rm -rf "$_tmp"
+                    extra_die "nhopkg falló al instalar la dependencia: $_m"
+                fi
+            done
+        fi
+    else
+        extra_log "Dependencias satisfechas."
+    fi
+    rm -rf "$_tmp"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Creación del paquete .nho
+# ---------------------------------------------------------------------------
+
+_extra_nhoid_header() {
+    printf '#%%NHO-0.5\n'
+    printf '# Package Maintainer:\t%s\n' "${packager:-$(whoami)}"
+    printf '\n'
+    printf '# Name:\t%s\n' "$1"
+    printf '# Version:\t%s\n' "$pkgver"
+    printf '# Release:\t%s\n' "$pkgrel"
+}
+
+_extra_write_empty_hook() {
+    local _out="$1" _fn="$2"
+    {
+        printf '%s() {\n' "$_fn"
+        printf '\tnoemptyfuncs\n'
+        printf '}\n\n'
+    } >> "$_out"
+}
+
+# extra_create_nho <dir_contenido> <dir_salida>
+# Crea el .nho y deja la ruta en EXTRA_NHO_OUT.
+extra_create_nho() {
+    local _dir="$1" _outdir="$2"
+    [[ -n "${pkgname:-}" ]] || extra_die "pkgname no definido."
+    [[ -n "${pkgver:-}" ]] || extra_die "pkgver no definido."
+    [[ -n "${pkgrel:-}" ]] || extra_die "pkgrel no definido."
+    [[ -d "$_dir" ]] || extra_die "No existe el directorio de contenido: $_dir"
+    mkdir -p "$_outdir"
+
+    local _arch_pkg="${pkg_arch:-$(uname -m)}"
+    local _os _desc _a _g _d _lic _od _size_kb _tmp _sha _outname
+    _os="$(uname -s | awk '{print tolower($1)}')"
+    _desc="${M_PKGDESC:-}"
+    _size_kb=$(( $(du -sk "$_dir" 2>/dev/null | cut -f1 || echo 0) ))
+    _tmp="$(mktemp -d)" || extra_die "No se pudo crear el directorio temporal."
+    EXTRA_TMP_NHO="$_tmp"
+
+    # data.tar.zst con el contenido, sin metadatos de Arch
+    if ! extra_tool tar -C "$_dir" --exclude='./.PKGINFO' --exclude='./.BUILDINFO' --exclude='./.MTREE' -c -p . 2>/dev/null \
+        | extra_tool zstd -q -o "$_tmp/data.tar.zst"; then
+        rm -rf "$_tmp"
+        extra_die "No se pudo comprimir el contenido del paquete $pkgname para .nho."
+    fi
+    _sha="$(extra_tool sha256sum "$_tmp/data.tar.zst" | awk '{print $1}')"
+
+    # nhoid
+    _lic="$(_extra_join_nonempty "${M_LICENSE[@]}")"
+    {
+        _extra_nhoid_header "$pkgname"
+        [[ -n "$_lic" ]] && printf '# License:\t%s\n' "$_lic"
+        for _g in "${M_GROUPS[@]}"; do
+            [[ -n "$_g" ]] && printf '# Group:\t%s\n' "$_g"
+        done
+        printf '# Repository:\t%s\n' "${NHOPKG_REPO:-extra}"
+        printf '# Arch:\t%s\n' "$_arch_pkg"
+        printf '# OS:\t%s\n' "$_os"
+        printf '# Installed-Size:\t%s KB\n' "$_size_kb"
+        printf '# Build-Duration:\t0 min\n'
+        printf '# Build-Date:\t%s\n' "$(date +%s)"
+        printf '# Build-Host:\t%s\n' "$(uname -n)"
+        [[ -n "${url:-}" ]] && printf '# Url:\t%s\n' "$url"
+        printf '# Description:\t%s\n' "$_desc"
+        printf '# SHA256:\t%s\n' "$_sha"
+        for _d in "${M_DEPENDS[@]}"; do [[ -n "$_d" ]] && printf '# Dep(post):\t%s\n' "$_d"; done
+        for _d in "${M_OPTDEPENDS[@]}"; do
+            _od="${_d%%:*}"
+            [[ -n "$_od" ]] && printf '# OptionalDep(post):\t%s\n' "$_od"
+        done
+        for _d in "${M_PROVIDES[@]}"; do [[ -n "$_d" ]] && printf '# Provides:\t%s\n' "$_d"; done
+        for _d in "${M_CONFLICTS[@]}"; do [[ -n "$_d" ]] && printf '# Conflicts:\t%s\n' "$_d"; done
+        for _d in "${M_REPLACES[@]}"; do [[ -n "$_d" ]] && printf '# Replaces:\t%s\n' "$_d"; done
+        for _d in "${M_BACKUP[@]}"; do [[ -n "$_d" ]] && printf '# Backup:\t%s\n' "$_d"; done
+        printf '\n'
+    } > "$_tmp/nhoid"
+    _extra_write_empty_hook "$_tmp/nhoid" "npostinstall"
+    _extra_write_empty_hook "$_tmp/nhoid" "npostremove"
+
+    _outname="${pkgname//\//_}-${pkgver}-${pkgrel}.${_os}-${_arch_pkg}.nho"
+    if ! extra_tool tar -C "$_tmp" -cf "$_outdir/$_outname" nhoid data.tar.zst; then
+        rm -rf "$_tmp"
+        extra_die "No se pudo crear el paquete nhopkg $_outname."
+    fi
+    rm -rf "$_tmp"
+    unset EXTRA_TMP_NHO
+    EXTRA_NHO_OUT="$_outdir/$_outname"
+    extra_log "${GREEN}Paquete nhopkg creado:${NC} $EXTRA_NHO_OUT"
+}
+
+# ---------------------------------------------------------------------------
+# Instalación con nhopkg
+# ---------------------------------------------------------------------------
+
+# extra_install_nho <archivo.nho> [--nodeps]
+extra_install_nho() {
+    local _nho="$1" _nodeps="${2:-}"
+    command -v nhopkg >/dev/null 2>&1 || extra_die "nhopkg no está instalado o no está en PATH."
+    local -a _args=(nhopkg -R -i)
+    [[ "$_nodeps" == "--nodeps" ]] && _args+=(--no-check-deps)
+    _args+=("$_nho")
+    extra_log "Instalando con nhopkg: ${_args[*]}"
+    "${_args[@]}"
+}

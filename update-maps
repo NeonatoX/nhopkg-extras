@@ -1,0 +1,393 @@
+#!/bin/bash
+###############################################################################
+# update-maps - actualiza maps/deb.map y maps/rpm.map con los paquetes
+#               disponibles en los repositorios de nhopkg
+#
+# Las entradas manuales de los mapas se conservan. Las entradas generadas se
+# guardan entre los marcadores "# BEGIN update-maps" y "# END update-maps".
+###############################################################################
+
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/libextracommon
+source "$SCRIPT_DIR/lib/libextracommon"
+
+usage() {
+    cat <<EOF
+$(basename "$0") - actualiza maps/deb.map y maps/rpm.map con el repo de nhopkg
+
+Uso: $(basename "$0") [opciones]
+
+Opciones:
+      --repo-root <dir>       Raíz del sistema nhopkg (por defecto: \$NHOPKG_ROOT o /)
+      --deb-contents <ruta|url>
+                              Índice Contents de Debian (archivo local o URL)
+                              Por defecto: Contents-amd64.gz de Debian stable
+      --only-deb              Actualiza solo maps/deb.map
+      --only-rpm              Actualiza solo maps/rpm.map
+      --dry-run               Muestra las entradas nuevas sin escribir los mapas
+  -h, --help                  Muestra esta ayuda
+
+El índice de archivos se toma de /var/nhopkg/repo/<repo>/files. Si falta, se
+descarga core.files.tar.zst desde la URL del repositorio en nhopkg.conf.
+EOF
+}
+
+repo_root="${NHOPKG_ROOT:-}"
+deb_contents="${EXTRAS_DEBIAN_CONTENTS_URL:-https://deb.debian.org/debian/dists/stable/main/Contents-amd64.gz}"
+only_deb=false
+only_rpm=false
+dry_run=false
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --repo-root)
+            [[ -n "${2:-}" ]] || extra_die "Falta el directorio para $1."
+            repo_root="$2"
+            shift 2
+            ;;
+        --deb-contents)
+            [[ -n "${2:-}" ]] || extra_die "Falta el archivo o URL para $1."
+            deb_contents="$2"
+            shift 2
+            ;;
+        --only-deb)
+            only_deb=true
+            shift
+            ;;
+        --only-rpm)
+            only_rpm=true
+            shift
+            ;;
+        --dry-run)
+            dry_run=true
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        -*)
+            extra_die "Opción desconocida: $1"
+            ;;
+        *)
+            extra_die "Argumento no esperado: $1"
+            ;;
+    esac
+done
+
+if [[ "$only_deb" == true && "$only_rpm" == true ]]; then
+    extra_die "No se pueden usar --only-deb y --only-rpm a la vez."
+fi
+
+# Cargar configuración de nhopkg (repositorios activos y URLs).
+_conf="${NHOPKG_CONF:-/etc/nhopkg/nhopkg.conf}"
+if [[ -f "$_conf" ]]; then
+    set +u
+    # shellcheck disable=SC1090
+    source "$_conf" >/dev/null 2>&1 || true
+    set -u
+fi
+: "${NHOPKG_LOCALSTATEDIR:=/var/nhopkg}"
+: "${NHOPKG_ACTIVE_REPOS:=core extra multilib}"
+
+repo_root="${repo_root%/}"
+STATE_DIR="${repo_root}${NHOPKG_LOCALSTATEDIR}"
+maps_dir="${EXTRA_MAPS_DIR}"
+
+TMP="$(mktemp -d)" || extra_die "No se pudo crear el directorio temporal."
+cleanup() {
+    rm -rf "$TMP"
+}
+trap cleanup EXIT
+
+# Descarga un archivo. Usa curl o wget del sistema y, si no hay, busybox.
+_download() {
+    local _url="$1" _dest="$2"
+    [[ -f "$_dest" ]] && return 0
+    extra_log "Descargando $_url"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --connect-timeout 30 --max-time 300 -o "$_dest" "$_url" || { rm -f "$_dest"; return 1; }
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q -O "$_dest" "$_url" || { rm -f "$_dest"; return 1; }
+    else
+        extra_tool wget -q -O "$_dest" "$_url" || { rm -f "$_dest"; return 1; }
+    fi
+    return 0
+}
+
+# Prepara el directorio de archivos y metadatos de un repositorio.
+# Deja las rutas en _REPO_FILES_DIR y _REPO_PKG_DIR.
+_prepare_repo() {
+    local _repo="$1"
+    local _files_dir="${STATE_DIR}/repo/${_repo}/files"
+    local _pkg_dir="${STATE_DIR}/repo/${_repo}/packages"
+    local _varname="NHOPKG_REPO_${_repo^^}"
+    local _url="${!_varname:-}"
+    local _tmp_repo="${TMP}/repo-${_repo}"
+
+    _REPO_FILES_DIR=""
+    _REPO_PKG_DIR=""
+
+    if [[ -d "$_files_dir" ]] && compgen -G "$_files_dir/*" >/dev/null; then
+        _REPO_FILES_DIR="$_files_dir"
+        [[ -d "$_pkg_dir" ]] && _REPO_PKG_DIR="$_pkg_dir"
+        return 0
+    fi
+
+    if [[ -z "$_url" ]]; then
+        return 1
+    fi
+
+    mkdir -p "$_tmp_repo/files" "$_tmp_repo/packages"
+    _download "${_url}/core.files.tar.zst" "${_tmp_repo}/files.tar.zst" || return 1
+    if ! extra_tool zstd -dc "${_tmp_repo}/files.tar.zst" \
+        | extra_tool tar -xf - -C "$_tmp_repo/files" 2>/dev/null; then
+        return 1
+    fi
+    _REPO_FILES_DIR="${_tmp_repo}/files"
+
+    if [[ -d "$_pkg_dir" ]] && compgen -G "$_pkg_dir/*" >/dev/null; then
+        _REPO_PKG_DIR="$_pkg_dir"
+    else
+        _download "${_url}/core.packages.tar.zst" "${_tmp_repo}/packages.tar.zst" || return 1
+        if ! extra_tool zstd -dc "${_tmp_repo}/packages.tar.zst" \
+            | extra_tool tar -xf - -C "$_tmp_repo/packages" 2>/dev/null; then
+            return 1
+        fi
+        _REPO_PKG_DIR="${_tmp_repo}/packages"
+    fi
+    return 0
+}
+
+# Construye el índice de bibliotecas de los repositorios:
+#   bh<TAB>librería<TAB>paquete1,paquete2
+_build_index() {
+    local _out="$1"
+    local _raw="${TMP}/index.raw"
+    local _repo _entry _base _pkgname _pkgmap _entry_name
+    : > "$_raw"
+
+    for _repo in ${NHOPKG_ACTIVE_REPOS}; do
+        if ! _prepare_repo "$_repo"; then
+            extra_warn "Repositorio $_repo sin índice de archivos; se omite."
+            continue
+        fi
+        if [[ -z "$_REPO_PKG_DIR" ]]; then
+            extra_warn "Repositorio $_repo sin metadatos de paquetes; se omite."
+            continue
+        fi
+
+        _pkgmap="${TMP}/pkgmap-${_repo}"
+        : > "$_pkgmap"
+        grep -H -m1 '^# Name:' "$_REPO_PKG_DIR"/* 2>/dev/null \
+            | awk -F':# Name:\t' 'NF >= 2 {
+                fn = $1
+                sub(/^.*\//, "", fn)
+                val = $2
+                gsub(/\r/, "", val)
+                print fn "\t" val
+            }' > "$_pkgmap"
+
+        for _entry in "$_REPO_FILES_DIR"/*; do
+            [[ -f "$_entry" ]] || continue
+            _base="${_entry##*/}"
+            _base="${_base%.zst}"
+            _pkgname="$(awk -F'\t' -v k="$_base" '$1 == k { print $2; exit }' "$_pkgmap")"
+            [[ -n "$_pkgname" ]] || continue
+
+            if [[ "$_entry" == *.zst ]]; then
+                extra_tool zstd -dc "$_entry" 2>/dev/null
+            else
+                cat "$_entry" 2>/dev/null
+            fi | awk -v pkg="$_pkgname" '
+                {
+                    line = $0
+                    sub(/^\.\//, "", line)
+                    sub(/^\//, "", line)
+                    if (line ~ /^(usr\/)?lib(32|64)?\/[^\/]+\.so(\.[0-9]+)*$/) {
+                        n = split(line, a, "/")
+                        print a[n] "\t" pkg
+                    }
+                }' >> "$_raw"
+        done
+    done
+
+    # Agrupar paquetes por nombre de biblioteca.
+    sort -t$'\t' -k1,1 -k2,2 -u "$_raw" | awk -F'\t' -v OFS='\t' '
+        function emit() {
+            if (prev == "") return
+            out = pkgs
+            if (pkgs32 != "") out = (out == "" ? pkgs32 : out "," pkgs32)
+            print prev, out
+        }
+        $1 != prev {
+            emit()
+            prev = $1
+            pkgs = ""
+            pkgs32 = ""
+        }
+        {
+            if ($2 ~ /^lib32-/) {
+                pkgs32 = (pkgs32 == "" ? $2 : pkgs32 "," $2)
+            } else {
+                pkgs = (pkgs == "" ? $2 : pkgs "," $2)
+            }
+        }
+        END {
+            emit()
+        }' > "$_out"
+    extra_log "Índice de bibliotecas: $(wc -l < "$_out") nombres."
+}
+
+# Genera las entradas RPM: cada soname de los repositorios apunta al paquete
+# que contiene esa biblioteca.
+_generate_rpm() {
+    local _index="$1" _out="$2"
+    awk -F'\t' -v OFS='\t' '{
+        print "rpm", $1, $2
+    }' "$_index" | sort -t$'\t' -k2,2 > "$_out"
+}
+
+# Genera las entradas Debian comparando las librerías de cada paquete Debian
+# (índice Contents) con las librerías de los paquetes de nhopkg.
+_generate_deb() {
+    local _contents="$1" _index="$2" _out="$3"
+    local _contents_file="$_contents" _stream
+
+    if [[ "$_contents" == http://* || "$_contents" == https://* ]]; then
+        case "$_contents" in
+            *.gz)  _contents_file="${TMP}/Contents.gz" ;;
+            *.xz)  _contents_file="${TMP}/Contents.xz" ;;
+            *.zst) _contents_file="${TMP}/Contents.zst" ;;
+            *)     _contents_file="${TMP}/Contents" ;;
+        esac
+        _download "$_contents" "$_contents_file" || extra_die "No se pudo descargar el índice Contents de Debian."
+    elif [[ ! -f "$_contents" ]]; then
+        extra_die "No existe el archivo Contents: $_contents"
+    fi
+
+    case "$_contents_file" in
+        *.gz)   _stream="$(printf '%s' "gzip -dc")" ;;
+        *.xz)   _stream="$(printf '%s' "xz -dc")" ;;
+        *.zst)  _stream="$(printf '%s' "zstd -dc")" ;;
+        *)      _stream="cat" ;;
+    esac
+
+    extra_tool $_stream "$_contents_file" \
+        | awk -F'\t' -v OFS='\t' '
+        NR == FNR {
+            target[$1] = $2
+            next
+        }
+        {
+            line = $0
+            sub(/\r$/, "", line)
+            sub(/^[ \t]+/, "", line)
+            if (line !~ /^[^ \t]+[ \t]+/) next
+            split(line, f, /[ \t]+/)
+            path = f[1]
+            pkgs = f[2]
+            if (path !~ /^(usr\/)?lib(32|64)?\/([^\/]+-linux-[^\/]+\/)?[^\/]+\.so\.[0-9]+(\.[0-9]+)*$/) next
+            base = path
+            sub(/^.*\//, "", base)
+            if (!(base in target)) next
+            m = split(pkgs, pl, ",")
+            for (i = 1; i <= m; i++) {
+                p = pl[i]
+                sub(/:.*/, "", p)
+                gsub(/\r/, "", p)
+                sub(/^.*\//, "", p)
+                if (p == "" || p ~ /-dev$|-dbg$|-dbgsym$/) continue
+                key = p SUBSEP target[base]
+                count[key]++
+            }
+        }
+        END {
+            for (key in count) {
+                split(key, kp, SUBSEP)
+                p = kp[1]
+                t = kp[2]
+                if (!(p in best_count) || count[key] > best_count[p] ||
+                    (count[key] == best_count[p] && t < best_target[p])) {
+                    best_count[p] = count[key]
+                    best_target[p] = t
+                }
+            }
+            for (p in best_target) {
+                print "deb", p, best_target[p]
+            }
+        }' "$_index" - | sort -t$'\t' -k2,2 > "$_out"
+}
+
+# Reemplaza el bloque generado de un mapa conservando las entradas manuales.
+# Si no hay cambios, no reescribe el archivo.
+_merge_map() {
+    local _map="$1" _gen="$2" _type="$3"
+    local _clean="${TMP}/map.clean" _keys="${TMP}/map.keys"
+    local _new="${TMP}/map.new" _result="${TMP}/map.result"
+
+    awk '
+        /^# BEGIN update-maps$/ { skip = 1; next }
+        /^# END update-maps$/   { skip = 0; next }
+        !skip { print }
+    ' "$_map" | awk '
+        /^[ \t]*$/ { blanks++; next }
+        { while (blanks > 0) { print ""; blanks-- } print }
+    ' > "$_clean"
+
+    awk -F'\t' -v type="$_type" '
+        /^[ \t]*#/ || /^[ \t]*$/ { next }
+        NF >= 3 { if ($1 == type) { k = $2; gsub(/[ \t]/, "", k); print k } }
+        NF == 2 { k = $1; gsub(/[ \t]/, "", k); print k }
+    ' "$_clean" | sort -u > "$_keys"
+
+    awk -F'\t' -v OFS='\t' '
+        NR == FNR { seen[$1] = 1; next }
+        !seen[$2] { print $1, $2, $3 }
+    ' "$_keys" "$_gen" | sort -t$'\t' -k2,2 > "$_new"
+
+    local _count
+    _count="$(wc -l < "$_new")"
+
+    if [[ "$dry_run" == true ]]; then
+        extra_log "Entradas generadas en $(basename "$_map"): $_count"
+        cat "$_new"
+        return 0
+    fi
+
+    cp "$_clean" "$_result"
+    if [[ "$_count" -gt 0 ]]; then
+        [[ -s "$_result" ]] && printf '\n' >> "$_result"
+        {
+            printf '# BEGIN update-maps\n'
+            printf '# Generado automáticamente por update-maps; no editar a mano.\n'
+            cat "$_new"
+            printf '# END update-maps\n'
+        } >> "$_result"
+    fi
+
+    if cmp -s "$_result" "$_map"; then
+        extra_log "Sin cambios en $(basename "$_map")."
+    else
+        mv "$_result" "$_map"
+        extra_log "Actualizado $(basename "$_map"): $_count entradas generadas."
+    fi
+}
+
+INDEX="${TMP}/libraries.tsv"
+_build_index "$INDEX"
+[[ -s "$INDEX" ]] || extra_die "No se encontraron bibliotecas en los repositorios de nhopkg."
+
+if [[ "$only_deb" != true ]]; then
+    RPM_GEN="${TMP}/rpm.gen"
+    _generate_rpm "$INDEX" "$RPM_GEN"
+    _merge_map "${maps_dir}/rpm.map" "$RPM_GEN" rpm
+fi
+
+if [[ "$only_rpm" != true ]]; then
+    DEB_GEN="${TMP}/deb.gen"
+    _generate_deb "$deb_contents" "$INDEX" "$DEB_GEN"
+    _merge_map "${maps_dir}/deb.map" "$DEB_GEN" deb
+fi

@@ -1,0 +1,212 @@
+#!/bin/bash
+###############################################################################
+# bindeb2nho - convierte un paquete .deb a .nho e lo instala con nhopkg
+###############################################################################
+
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/libextracommon
+source "$SCRIPT_DIR/lib/libextracommon"
+
+usage() {
+    cat <<EOF
+$(basename "$0") - convierte un .deb a .nho y lo instala con nhopkg
+
+Uso: $(basename "$0") [opciones] <archivo.deb>
+
+Opciones:
+  -o, --output <dir>  Directorio de salida para el .nho (por defecto: \$PWD)
+      --nodeps        Omitir resolución de dependencias (nhopkg --no-check-deps)
+      --noconfirm     Sin preguntas (reservado; fase 1 no pregunta)
+      --no-install    Solo crear el .nho, no instalarlo
+  -h, --help          Muestra esta ayuda
+EOF
+}
+
+output_dir="$PWD"
+nodeps=false
+noconfirm=false
+no_install=false
+deb_file=""
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -o|--output)
+            [[ -n "${2:-}" ]] || extra_die "Falta el directorio para $1."
+            output_dir="$2"
+            shift 2
+            ;;
+        --nodeps)
+            nodeps=true
+            shift
+            ;;
+        --noconfirm)
+            noconfirm=true
+            shift
+            ;;
+        --no-install)
+            no_install=true
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        -*)
+            extra_die "Opción desconocida: $1"
+            ;;
+        *)
+            [[ -z "$deb_file" ]] || extra_die "Solo se admite un archivo .deb."
+            deb_file="$1"
+            shift
+            ;;
+    esac
+done
+
+[[ -n "$deb_file" ]] || { usage >&2; extra_die "Falta el archivo .deb."; }
+[[ -f "$deb_file" ]] || extra_die "No existe el archivo: $deb_file"
+deb_file="$(cd "$(dirname "$deb_file")" && pwd)/$(basename "$deb_file")"
+output_dir="$(mkdir -p "$output_dir" && cd "$output_dir" && pwd)"
+
+tmp="$(mktemp -d)" || extra_die "No se pudo crear el directorio temporal."
+cleanup() {
+    rm -rf "$tmp"
+    [[ -n "${EXTRA_TMP_NHO:-}" ]] && rm -rf "$EXTRA_TMP_NHO"
+}
+trap cleanup EXIT
+
+extra_reset_meta
+
+extra_log "Leyendo control del .deb con dpkg-deb de busybox..."
+extra_bb dpkg-deb -e "$deb_file" "$tmp/control" || extra_die "No se pudo extraer el control del .deb."
+[[ -f "$tmp/control/control" ]] || extra_die "El .deb no contiene el archivo control."
+
+# --- Parsear control ---
+d_package="" d_version="" d_arch="" d_maintainer="" d_description="" d_homepage=""
+d_depends="" d_predepends="" d_recommends="" d_suggests=""
+d_conflicts="" d_breaks="" d_replaces="" d_provides=""
+
+while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ "$line" =~ ^[[:space:]] ]] && continue
+    [[ "$line" == *:* ]] || continue
+    key="${line%%:*}"
+    val="${line#*:}"
+    val="${val#"${val%%[![:space:]]*}"}"
+    case "$key" in
+        Package)      d_package="$val" ;;
+        Version)      d_version="$val" ;;
+        Architecture) d_arch="$val" ;;
+        Maintainer)   d_maintainer="$val" ;;
+        Description)  d_description="$val" ;;
+        Homepage)     d_homepage="$val" ;;
+        Depends)      d_depends="$val" ;;
+        Pre-Depends)  d_predepends="$val" ;;
+        Recommends)   d_recommends="$val" ;;
+        Suggests)     d_suggests="$val" ;;
+        Conflicts)    d_conflicts="$val" ;;
+        Breaks)       d_breaks="$val" ;;
+        Replaces)     d_replaces="$val" ;;
+        Provides)     d_provides="$val" ;;
+    esac
+done < "$tmp/control/control"
+
+[[ -n "$d_package" ]] || extra_die "El .deb no define Package."
+[[ -n "$d_version" ]] || extra_die "El .deb no define Version."
+
+# --- Versión Debian: [epoch:]upstream[-revision] ---
+v="${d_version}"
+epoch=""
+if [[ "$v" == *:* ]]; then
+    epoch="${v%%:*}"
+    v="${v#*:}"
+fi
+if [[ "$v" == *-* ]]; then
+    pkgver="${v%-*}"
+    pkgrel="${v##*-}"
+else
+    pkgver="$v"
+    pkgrel="1"
+fi
+[[ -n "$epoch" && "$epoch" != "0" ]] && extra_warn "Epoch $epoch descartado (nhopkg no lo usa)."
+
+# --- Arquitectura Debian -> nhopkg ---
+case "$d_arch" in
+    amd64)       pkg_arch="x86_64" ;;
+    arm64)       pkg_arch="aarch64" ;;
+    i386)        pkg_arch="i686" ;;
+    armhf)       pkg_arch="armv7h" ;;
+    all|noarch)  pkg_arch="any" ;;
+    *)           pkg_arch="$d_arch" ;;
+esac
+
+pkgname="$d_package"
+M_PKGDESC="$d_description"
+[[ -n "$d_homepage" ]] && url="$d_homepage"
+[[ -n "$d_maintainer" ]] && packager="$d_maintainer"
+
+# Listas separadas por comas -> arrays, sin restricciones de versión
+_split_deb_list() {
+    local _raw="$1" _item
+    local -a _items=()
+    [[ -z "$_raw" ]] && return 0
+    IFS=',' read -ra _items <<< "$_raw"
+    for _item in "${_items[@]}"; do
+        _item="$(printf '%s' "$_item" | extra_strip_version)"
+        [[ -n "$_item" ]] && printf '%s\n' "$_item"
+    done
+}
+
+if [[ -n "$d_provides" ]]; then
+    mapfile -t M_PROVIDES < <(_split_deb_list "$d_provides")
+fi
+if [[ -n "$d_conflicts" || -n "$d_breaks" ]]; then
+    mapfile -t M_CONFLICTS < <(_split_deb_list "${d_conflicts},${d_breaks}")
+fi
+if [[ -n "$d_replaces" ]]; then
+    mapfile -t M_REPLACES < <(_split_deb_list "$d_replaces")
+fi
+
+# --- Dependencias ---
+_deb_add_dep_field() {
+    local _raw="$1" _item
+    local _dest="$2"
+    local -n _arr="$_dest"
+    local -a _items=()
+    [[ -n "$_raw" ]] || return 0
+    IFS=',' read -r -a _items <<< "$_raw"
+    for _item in "${_items[@]}"; do
+        _item="${_item//$'\n'/ }"
+        _item="$(printf '%s' "$_item" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
+        [[ -n "$_item" ]] && _arr+=("$_item")
+    done
+}
+
+_deb_add_dep_field "$d_depends" EXTRA_DEP_RAW_REQUIRED
+_deb_add_dep_field "$d_predepends" EXTRA_DEP_RAW_REQUIRED
+_deb_add_dep_field "$d_recommends" EXTRA_DEP_RAW_OPTIONAL
+_deb_add_dep_field "$d_suggests" EXTRA_DEP_RAW_OPTIONAL
+
+# --- Extraer contenido con dpkg-deb de busybox ---
+extra_log "Extrayendo contenido del .deb..."
+mkdir -p "$tmp/data"
+extra_bb dpkg-deb -x "$deb_file" "$tmp/data" || extra_die "No se pudo extraer el contenido del .deb."
+
+# --- Resolver dependencias con nhopkg e instalar las faltantes ---
+extra_process_dependencies deb "$nodeps" "$no_install"
+
+# --- Crear el .nho ---
+extra_log "Creando .nho para $pkgname $pkgver-$pkgrel ($pkg_arch)..."
+extra_create_nho "$tmp/data" "$output_dir"
+nho_file="$EXTRA_NHO_OUT"
+
+# --- Instalar ---
+if [[ "$no_install" == true ]]; then
+    extra_log "Listo (--no-install): $nho_file"
+else
+    extra_log "Instalando $nho_file..."
+    if ! extra_install_nho "$nho_file" "$([[ "$nodeps" == true ]] && echo --nodeps)"; then
+        extra_die "nhopkg falló al instalar $nho_file."
+    fi
+    extra_log "${GREEN}Instalación completada:${NC} $nho_file"
+fi
